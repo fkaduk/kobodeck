@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"net"
 	"net/http/httptest"
 	"strings"
 	"sync/atomic"
@@ -54,13 +55,21 @@ func TestWaitForHostnameRetriesUntilResolutionSucceeds(t *testing.T) {
 
 func TestWaitForReadeckDNSTimesOut(t *testing.T) {
 	// Given
+	lookupErr := &net.DNSError{Err: "resolver-secret", IsNotFound: true}
 	lookup := func(context.Context, string) ([]string, error) {
-		return nil, errors.New("network is unreachable")
+		return nil, lookupErr
 	}
+	output := captureDiagnosticLog(t)
 	// When
 	err := waitForHostname(context.Background(), "readeck.example", 10*time.Millisecond, lookup)
 	// Then
-	if err == nil || !strings.Contains(err.Error(), "startup deadline") {
-		t.Fatalf("waitForHostname error = %v, want startup deadline error", err)
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, lookupErr) {
+		t.Fatalf("waitForHostname error = %v, want deadline and DNS causes", err)
+	}
+	if !strings.Contains(output.String(), "error_kind=dns_not_found") || !strings.Contains(err.Error(), "last DNS lookup: dns_not_found") {
+		t.Fatalf("missing DNS classification: log = %q, error = %v", output.String(), err)
+	}
+	if strings.Contains(output.String()+err.Error(), "resolver-secret") {
+		t.Fatal("DNS diagnostics printed the raw resolver error")
 	}
 }

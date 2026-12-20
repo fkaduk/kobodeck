@@ -4,9 +4,11 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
 	"os"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -32,12 +34,35 @@ type app struct {
 // acquireLock acquires an exclusive non-blocking flock on path.
 // Returns an error if another instance is already running.
 func acquireLock(path string) (*os.File, error) {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o600)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file: %w", err)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		return nil, errors.Join(errors.New("already running"), f.Close())
+		var owner [256]byte
+		n, readErr := f.ReadAt(owner[:], 0)
+		ownerDetails := strings.TrimSpace(string(owner[:n]))
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			ownerDetails = "unavailable: " + readErr.Error()
+		}
+		lockErr := errors.New("already running")
+		if ownerDetails != "" {
+			lockErr = fmt.Errorf("already running; recorded lock owner: %s", ownerDetails)
+		}
+		return nil, errors.Join(lockErr, f.Close())
+	}
+	if err := f.Truncate(0); err != nil {
+		return nil, errors.Join(fmt.Errorf("clear lock owner record: %w", err), syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return nil, errors.Join(fmt.Errorf("seek lock owner record: %w", err), syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
+	}
+	ownerRecord := fmt.Sprintf("pid=%d started=%s\n", os.Getpid(), time.Now().UTC().Format(time.RFC3339Nano))
+	if _, err := f.WriteString(ownerRecord); err != nil {
+		return nil, errors.Join(fmt.Errorf("write lock owner record: %w", err), syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
+	}
+	if err := f.Sync(); err != nil {
+		return nil, errors.Join(fmt.Errorf("sync lock owner record: %w", err), syscall.Flock(int(f.Fd()), syscall.LOCK_UN), f.Close())
 	}
 	return f, nil
 }
@@ -74,7 +99,14 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	defer closeWithWarning("lock file", lock)
+	log.Printf("lock acquired pid=%d", os.Getpid())
+	defer func() {
+		if err := lock.Close(); err != nil {
+			log.Printf("warning: close lock file: %v", err)
+			return
+		}
+		log.Printf("lock released pid=%d", os.Getpid())
+	}()
 	log.Printf("loading config file %s", configFile)
 	cfg, configErr := loadConfig(configFile)
 	if errors.Is(configErr, os.ErrNotExist) && configFile == defaultConfigPath {

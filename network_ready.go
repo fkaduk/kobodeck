@@ -21,7 +21,7 @@ const (
 func waitForReadeckDNS(ctx context.Context, serverURL string, timeout time.Duration) error {
 	parsedURL, err := url.Parse(serverURL)
 	if err != nil {
-		return fmt.Errorf("parse Readeck URL for DNS readiness: %w", err)
+		return &readeckError{summary: "parse Readeck URL for DNS readiness: invalid URL", cause: err}
 	}
 	host := parsedURL.Hostname()
 	if host == "" {
@@ -60,14 +60,14 @@ func waitForHostname(ctx context.Context, host string, timeout time.Duration, lo
 		}
 		lastErr = err
 		if attempts == 1 {
-			log.Printf("network readiness DNS pending host=%q error=%v", host, err)
+			log.Printf("network readiness DNS pending host=%q error_kind=%s", host, networkErrorKind(err))
 		}
 
 		timer := time.NewTimer(networkReadyRetryInterval)
 		select {
 		case <-deadlineCtx.Done():
 			timer.Stop()
-			lookupErr := fmt.Errorf("last DNS lookup: %w", lastErr)
+			lookupErr := newReadeckNetworkError("last DNS lookup", lastErr)
 			return fmt.Errorf("resolve Readeck host %q before startup deadline: %w", host,
 				errors.Join(deadlineCtx.Err(), lookupErr))
 		case <-timer.C:

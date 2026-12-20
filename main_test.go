@@ -14,6 +14,13 @@ func TestAcquireLockRejectsSecondProcess(t *testing.T) {
 	if err != nil {
 		t.Fatalf("first acquireLock: %v", err)
 	}
+	owner, err := os.ReadFile(lockFilePath)
+	if err != nil {
+		t.Fatalf("read lock owner: %v", err)
+	}
+	if !strings.Contains(string(owner), "pid=") {
+		t.Fatalf("lock owner record = %q, want PID", owner)
+	}
 	t.Cleanup(func() {
 		if err := first.Close(); err != nil {
 			t.Errorf("close first lock: %v", err)
@@ -28,8 +35,8 @@ func TestAcquireLockRejectsSecondProcess(t *testing.T) {
 		}
 		t.Fatal("second acquireLock unexpectedly succeeded")
 	}
-	if err == nil || err.Error() != "already running" {
-		t.Fatalf("second acquireLock error = %v, want already running", err)
+	if err == nil || !strings.Contains(err.Error(), "already running") || !strings.Contains(err.Error(), "recorded lock owner: pid=") {
+		t.Fatalf("second acquireLock error = %v, want already running with recorded owner", err)
 	}
 }
 
