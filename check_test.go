@@ -20,7 +20,7 @@ func TestRunCheckMode(t *testing.T) {
 	}))
 	t.Cleanup(simulatedReadeckServer.Close)
 	cfg := appConfig{
-		Server: serverConfig{URL: simulatedReadeckServer.URL, Timeout: 5},
+		Server: serverConfig{URL: strings.Replace(simulatedReadeckServer.URL, "://", "://user-secret:password-secret@", 1), Timeout: 5},
 		Fetch:  fetchConfig{Workers: 2, Limit: 10, Labels: "tech"},
 		Output: outputConfig{Path: outputDir, Delete: true},
 	}
@@ -46,6 +46,9 @@ func TestRunCheckMode(t *testing.T) {
 	}
 	if strings.Contains(text, "excluded — Excluded article") {
 		t.Fatalf("check output contains label-filtered bookmark:\n%s", text)
+	}
+	if strings.Contains(text, "user-secret") || strings.Contains(text, "password-secret") {
+		t.Fatal("check output printed URL credentials")
 	}
 	entries, err := os.ReadDir(outputDir)
 	if err != nil {

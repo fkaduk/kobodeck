@@ -3,7 +3,17 @@ package main
 import (
 	"fmt"
 	"io"
+	"net/url"
 )
+
+// serverURLForDisplay retains the configured destination without credentials or query data.
+func serverURLForDisplay(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Host == "" {
+		return "(invalid URL)"
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path, RawPath: u.RawPath}).String()
+}
 
 // runCheck prints the active configuration and lists bookmarks that would be
 // synced, without downloading anything. Used by the --check flag.
@@ -14,7 +24,7 @@ func (a app) runCheck(w io.Writer) error {
   Workers: %d
   Limit:   %d
   Delete:  %v
-`, a.cfg.Server.URL, a.cfg.Output.Path, a.cfg.Fetch.Workers, a.cfg.Fetch.Limit, a.cfg.Output.Delete)
+`, serverURLForDisplay(a.cfg.Server.URL), a.cfg.Output.Path, a.cfg.Fetch.Workers, a.cfg.Fetch.Limit, a.cfg.Output.Delete)
 	if a.cfg.Fetch.Labels != "" {
 		output += fmt.Sprintf("  Labels:  %s\n\n", a.cfg.Fetch.Labels)
 	} else {

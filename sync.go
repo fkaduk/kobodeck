@@ -23,6 +23,8 @@ type downloadRun struct {
 	failures     chan error
 }
 
+var syncRunID atomic.Uint64
+
 func newDownloadRun(workerLimit, maxDownloads int, download func(readeckBookmark) (bool, error)) *downloadRun {
 	run := &downloadRun{
 		download: download,
@@ -67,10 +69,23 @@ func (a app) sync(check bool) error {
 		log.SetOutput(os.Stdout)
 		return a.runCheck(os.Stdout)
 	}
-	log.Println("connecting to", a.cfg.Server.URL)
+	runID := fmt.Sprintf("%d-%d", os.Getpid(), syncRunID.Add(1))
+	a.readeck.runID = runID
+	log.Printf("sync run_id=%q pid=%d phase=startup", runID, os.Getpid())
+	start := time.Now()
+	defer func() {
+		log.Printf("sync run_id=%q phase=complete duration=%s", runID, time.Since(start).Truncate(time.Millisecond))
+	}()
+	log.Printf("sync run_id=%q phase=network_readiness", runID)
+	readinessStart := time.Now()
 	if err := waitForReadeckDNS(context.Background(), a.cfg.Server.URL, networkReadyTimeout); err != nil {
+		log.Printf("sync run_id=%q phase=network_readiness outcome=failed error=%v network={%s}",
+			runID, err, networkSnapshot())
 		return err
 	}
+	log.Printf("sync run_id=%q phase=network_ready wait=%s", runID, time.Since(readinessStart).Truncate(time.Millisecond))
+	log.Printf("sync run_id=%q phase=list_bookmarks", runID)
+	a.readeck.phase = "list_bookmarks"
 	entries, err := a.readeck.listBookmarks(a.cfg.Fetch)
 	for attempt := 1; err != nil && attempt < 5; attempt++ {
 		delay := time.Duration(1<<uint(attempt)) * time.Second
@@ -81,6 +96,8 @@ func (a app) sync(check bool) error {
 	if err != nil {
 		return err
 	}
+	log.Printf("sync run_id=%q phase=download bookmarks=%d", runID, len(entries))
+	a.readeck.phase = "download"
 
 	matchedEntries, _ := filterBookmarksByLabel(entries, a.cfg.Fetch.Labels)
 	keepLocal := make(map[string]bool)
@@ -114,6 +131,8 @@ func (a app) sync(check bool) error {
 	if downloadsChanged {
 		filesChanged = true
 	}
+	log.Printf("sync run_id=%q phase=reconcile", runID)
+	a.readeck.phase = "reconcile"
 	changed, err := syncLocalBooks(a.readeck, a.nickel, a.cfg, keepLocal, bookmarks, a.cfg.Output.Delete)
 	if err != nil {
 		log.Println("local book sync error:", err)
@@ -124,6 +143,7 @@ func (a app) sync(check bool) error {
 	}
 
 	if filesChanged {
+		log.Printf("sync run_id=%q phase=rescan", runID)
 		if err := nickelRescan(a.nickelStatusPath); err != nil {
 			log.Printf("nickel rescan failed: %v", err)
 			syncErr = errors.Join(syncErr, fmt.Errorf("nickel rescan failed: %w", err))

@@ -42,6 +42,8 @@ type readeckClient struct {
 	baseURL    string
 	token      string
 	verbose    bool
+	runID      string
+	phase      string
 }
 
 func newReadeckClient(httpClient *http.Client, server serverConfig, verbose bool) readeckClient {
@@ -50,6 +52,14 @@ func newReadeckClient(httpClient *http.Client, server serverConfig, verbose bool
 		baseURL:    server.URL,
 		token:      server.Token,
 		verbose:    verbose,
+	}
+}
+
+// closeReadeckResponseBody reports close failures without logging remote text.
+func closeReadeckResponseBody(body io.Closer) {
+	err := body.Close()
+	if err != nil {
+		log.Printf("warning: close Readeck response body: %s", networkErrorKind(err))
 	}
 }
 
@@ -99,17 +109,17 @@ func (client readeckClient) buildBookmarkURL(id string) (string, error) {
 	}
 	apiURL, err := url.JoinPath(client.baseURL, "api", "bookmarks", id)
 	if err != nil {
-		return "", fmt.Errorf("build bookmark URL: %w", err)
+		return "", &readeckError{summary: "build bookmark URL: invalid URL", cause: err}
 	}
 	return apiURL, nil
 }
 
 // doAPIRequest sends an authenticated API request and returns the response body.
 // Returns an error if the status code is outside the 2xx range.
-func (client readeckClient) doAPIRequest(method, apiURL string, body io.Reader) ([]byte, error) {
+func (client readeckClient) doAPIRequest(method, apiURL string, body io.Reader) (data []byte, returnErr error) {
 	req, err := http.NewRequest(method, apiURL, body)
 	if err != nil {
-		return nil, err
+		return nil, &readeckError{summary: "build API request: invalid request", cause: err}
 	}
 	req.Header.Set("Authorization", "Bearer "+client.token)
 	if body != nil {
@@ -117,29 +127,32 @@ func (client readeckClient) doAPIRequest(method, apiURL string, body io.Reader) 
 	}
 	req.Header.Set("Accept", "application/json")
 
-	start := time.Now()
+	req, finishTrace := startHTTPAttempt(req, client.runID, client.phase, client.verbose)
+	status := 0
+	var responseBytes int64
+	defer func() {
+		finishTrace(status, responseBytes, returnErr)
+	}()
 	resp, err := client.httpClient.Do(req)
 	if err != nil {
-		debugf(client.verbose, "http method=%s path=%s outcome=transport_failure duration=%s",
-			method, req.URL.Path, time.Since(start).Truncate(time.Millisecond))
-		return nil, err
+		return nil, newReadeckNetworkError("send API request", err)
 	}
-	defer closeWithWarning("API response body", resp.Body)
+	status = resp.StatusCode
+	defer closeReadeckResponseBody(resp.Body)
 	if resp.ContentLength > maxAPIResponseSize {
-		return nil, fmt.Errorf("API response exceeds %d-byte limit", maxAPIResponseSize)
+		return nil, &readeckError{summary: fmt.Sprintf("API response exceeds %d-byte limit", maxAPIResponseSize)}
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseSize+1))
-	debugf(client.verbose, "http method=%s path=%s status=%d bytes=%d duration=%s",
-		method, req.URL.Path, resp.StatusCode, len(data), time.Since(start).Truncate(time.Millisecond))
+	data, err = io.ReadAll(io.LimitReader(resp.Body, maxAPIResponseSize+1))
+	responseBytes = int64(len(data))
 	if err != nil {
-		return nil, err
+		return nil, newReadeckNetworkError("read API response", err)
 	}
 	if len(data) > maxAPIResponseSize {
-		return nil, fmt.Errorf("API response exceeds %d-byte limit", maxAPIResponseSize)
+		return nil, &readeckError{summary: fmt.Sprintf("API response exceeds %d-byte limit", maxAPIResponseSize)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return data, fmt.Errorf("API %s %s: %s", method, apiURL, resp.Status)
+		return data, &readeckError{summary: fmt.Sprintf("API request: HTTP %d", resp.StatusCode)}
 	}
 	return data, nil
 }
@@ -184,11 +197,11 @@ func (client readeckClient) listBookmarks(fetch fetchConfig) ([]readeckBookmark,
 	for offset := 0; ; offset += batchSize {
 		apiURL, err := url.JoinPath(client.baseURL, "api", "bookmarks")
 		if err != nil {
-			return nil, fmt.Errorf("build bookmark list URL: %w", err)
+			return nil, &readeckError{summary: "build bookmark list URL: invalid URL", cause: err}
 		}
 		u, err := url.Parse(apiURL)
 		if err != nil {
-			return nil, fmt.Errorf("build bookmark list URL: %w", err)
+			return nil, &readeckError{summary: "build bookmark list URL: invalid URL", cause: err}
 		}
 		query := u.Query()
 		query.Set("is_archived", "false")
@@ -208,7 +221,7 @@ func (client readeckClient) listBookmarks(fetch fetchConfig) ([]readeckBookmark,
 
 		var pageItems []readeckBookmark
 		if err := json.Unmarshal(data, &pageItems); err != nil {
-			return nil, fmt.Errorf("decode bookmarks: %w", err)
+			return nil, &readeckError{summary: "decode bookmarks: invalid JSON response", cause: err}
 		}
 		all = append(all, pageItems...)
 
@@ -236,7 +249,7 @@ func (client readeckClient) getBookmark(id string) (readeckBookmark, error) {
 	}
 	var bookmark readeckBookmark
 	if err := json.Unmarshal(data, &bookmark); err != nil {
-		return readeckBookmark{}, err
+		return readeckBookmark{}, &readeckError{summary: "decode bookmark: invalid JSON response", cause: err}
 	}
 	return bookmark, nil
 }
@@ -268,7 +281,7 @@ func (client readeckClient) downloadBookmarkFile(outputCfg outputConfig, entry r
 	}
 	epubURL, err := url.JoinPath(client.baseURL, "api", "bookmarks", entry.ID, "article.epub")
 	if err != nil {
-		return false, fmt.Errorf("build download URL: %w", err)
+		return false, &readeckError{summary: "build download URL: invalid URL", cause: err}
 	}
 
 	checkPath, err := buildBookmarkFilePath(outputCfg.Path, entry.ID, ".kepub.epub")
@@ -297,34 +310,49 @@ func (client readeckClient) downloadBookmarkFile(outputCfg outputConfig, entry r
 		return false, fmt.Errorf("close temporary EPUB %s: %w", output, err)
 	}
 
-	log.Printf("downloading %s to %s", epubURL, output)
+	log.Printf("downloading bookmark %s to %s", entry.ID, output)
 	req, err := http.NewRequest(http.MethodGet, epubURL, nil)
 	if err != nil {
-		return false, fmt.Errorf("build download request: %w", err)
+		return false, &readeckError{summary: "build download request: invalid URL", cause: err}
 	}
 	req.Header.Set("Authorization", "Bearer "+client.token)
 
+	req, finishTrace := startHTTPAttempt(req, client.runID, client.phase, client.verbose)
 	resp, err := client.httpClient.Do(req)
 	if err != nil {
-		return false, fmt.Errorf("download %s: %w", epubURL, err)
+		err := newReadeckNetworkError("send download request", err)
+		finishTrace(0, 0, err)
+		return false, err
 	}
-	defer closeWithWarning("download response body", resp.Body)
+	defer closeReadeckResponseBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
-		return false, fmt.Errorf("download %s: %s", epubURL, resp.Status)
+		err := &readeckError{summary: fmt.Sprintf("download request: HTTP %d", resp.StatusCode)}
+		finishTrace(resp.StatusCode, 0, err)
+		return false, err
 	}
 	if resp.ContentLength > maxEPUBSize {
-		return false, fmt.Errorf("download %s exceeds %d-byte limit", epubURL, maxEPUBSize)
+		err := &readeckError{summary: fmt.Sprintf("download exceeds %d-byte limit", maxEPUBSize)}
+		finishTrace(resp.StatusCode, 0, err)
+		return false, err
 	}
 
 	out, err := os.OpenFile(output, os.O_WRONLY|os.O_TRUNC, 0o600)
 	if err != nil {
+		finishTrace(resp.StatusCode, 0, nil)
 		return false, fmt.Errorf("open temporary EPUB %s: %w", output, err)
 	}
 
-	n, writeErr := io.Copy(out, io.LimitReader(resp.Body, maxEPUBSize+1))
+	n, readErr, writeErr := copyResponseBody(out, io.LimitReader(resp.Body, maxEPUBSize+1))
+	if readErr != nil {
+		readErr = newReadeckNetworkError("read download response", readErr)
+	}
+	finishTrace(resp.StatusCode, n, readErr)
 	syncErr := out.Sync()
 	closeErr := out.Close()
-	if writeErr != nil || syncErr != nil || closeErr != nil {
+	if readErr != nil || writeErr != nil || syncErr != nil || closeErr != nil {
+		if readErr != nil {
+			return false, readErr
+		}
 		if writeErr != nil {
 			return false, fmt.Errorf("write %s: %w", output, writeErr)
 		}
@@ -334,7 +362,7 @@ func (client readeckClient) downloadBookmarkFile(outputCfg outputConfig, entry r
 		return false, fmt.Errorf("close %s: %w", output, closeErr)
 	}
 	if n > maxEPUBSize {
-		return false, fmt.Errorf("download %s exceeds %d-byte limit", epubURL, maxEPUBSize)
+		return false, fmt.Errorf("download exceeds %d-byte limit", maxEPUBSize)
 	}
 	log.Printf("wrote %s (%d bytes)", output, n)
 
