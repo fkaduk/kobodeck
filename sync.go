@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -67,7 +68,9 @@ func (a app) sync(check bool) error {
 		return a.runCheck(os.Stdout)
 	}
 	log.Println("connecting to", a.cfg.Server.URL)
-	time.Sleep(5 * time.Second)
+	if err := waitForReadeckDNS(context.Background(), a.cfg.Server.URL, networkReadyTimeout); err != nil {
+		return err
+	}
 	entries, err := a.readeck.listBookmarks(a.cfg.Fetch)
 	for attempt := 1; err != nil && attempt < 5; attempt++ {
 		delay := time.Duration(1<<uint(attempt)) * time.Second
