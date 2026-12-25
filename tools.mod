@@ -1,6 +1,6 @@
 module github.com/fkaduk/kobodeck/tools
 
-go 1.27.3
+go 1.27.5
 
 tool (
 	github.com/golangci/golangci-lint/v2/cmd/golangci-lint
